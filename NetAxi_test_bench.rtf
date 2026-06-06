@@ -1,0 +1,339 @@
+{\rtf1\ansi\ansicpg1252\cocoartf2822
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\paperw11900\paperh16840\margl1440\margr1440\vieww11520\viewh8400\viewkind0
+\pard\tx720\tx1440\tx2160\tx2880\tx3600\tx4320\tx5040\tx5760\tx6480\tx7200\tx7920\tx8640\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 /*------------------------------------------------------------------------------\
+ * File          : NetAXI_tb.sv\
+ * Project       : RTL\
+ * Author        : epchja\
+ * Creation date : Mar 23, 2026\
+ * Description   : Final Testbench - Multichannel Support & Scoreboard Fixed\
+ *------------------------------------------------------------------------------*/\
+\
+`timescale 1ns/1ps\
+\
+module NetAXI_tb;\
+\
+	import system_params_pkg::*;\
+	import net_params_pkg::*;\
+	import axi_desc_pkg::*;\
+	import port_to_addr::*;\
+	import packet_library_pkg::*;\
+	\
+	typedef enum logic [2:0] \{\
+		B_OKAY   			= 3'd0,\
+		B_EXOKEY 			= 3'd1,\
+		B_SLVERR 			= 3'd2,\
+		B_DECERR 			= 3'd3, \
+		NON_IP_PROTOCOL 	= 3'd4,\
+		NO_MAPPED_DST_ADDR 	= 3'd5,\
+		OK					= 3'd6\
+	\} error_t;\
+\
+	// Signals\
+	logic                clk;\
+	logic                rst_n;\
+	logic                net_in_valid;\
+	logic [BITS_PER_BUS-1:0] bus;\
+	port_map_entry_t     port_to_addr [255:0];\
+	axi_desc_t           axi_desc_i; \
+	axi_desc_t           axi_desc_q; \
+	logic [2:0]		     error_q;\
+	logic                net_in_ready;\
+	\
+	// ============================================================\
+	// Testbench Statistics Counters\
+	// ============================================================\
+	int total_injected;\
+	int total_success;\
+	int total_rejections;\
+\
+	NetAXI dut(.*); \
+\
+	// Internal signal to force "read" of all bits\
+	logic dummy_read_bit;\
+	\
+	// Buffer to capture data coming out of the DUT - Sized for the largest packet\
+	logic [7:0] captured_data [0:WORST_CASE_PACKET_SIZE];\
+	int capture_idx;\
+	\
+	// Clock Generation\
+	always begin\
+	 #5 clk = ~clk;\
+	end\
+\
+	// Monitor and Dummy Read\
+	always @(posedge clk) begin\
+		// XOR reduction of the entire struct ensures all bits are "read"\
+		dummy_read_bit <= ^axi_desc_q; \
+	end\
+	\
+	// ============================================================\
+	// Main Test Simulation\
+	// ============================================================\
+	initial begin\
+		\
+		// Debug requirement\
+		$fsdbDumpvars(0, NetAXI_tb, "+all", "+mda", "+functions");\
+		\
+		// Initialization and Reset\
+		bus             <= '0;\
+		net_in_valid    <= 1'b0;\
+		axi_desc_i       = '0;\
+		clk              = 1'b0;\
+		rst_n            = 1'b0;\
+		total_injected   = 0;\
+		total_success    = 0;\
+		total_rejections = 0;\
+\
+		// Setup Port Mapping\
+		for (int i=0; i<256; i++) port_to_addr[i] = '0;\
+		port_to_addr[80].addr   = 32'hAABB_CCDD;\
+		port_to_addr[80].valid  = 1'b1;\
+//		port_to_addr[443].addr  = 32'hDEAF_BEEF;\
+//		port_to_addr[443].valid = 1'b1;\
+//		port_to_addr[2049].addr  = 32'hFEED_FACE;\
+//		port_to_addr[2049].valid = 1'b1;\
+		\
+		@(negedge clk);\
+		rst_n = 1'b1; // Release reset\
+		\
+		fork\
+			\
+			// ============================================================\
+			// THREAD 1: Network Packet Injection\
+			// ============================================================\
+			begin\
+				send_network_packet(TEST_FRAME_1, FRAME_SIZE_1, 1);\
+				send_network_packet(TEST_FRAME_2, FRAME_SIZE_2, 2); \
+				send_network_packet(TEST_FRAME_3, FRAME_SIZE_3, 3); \
+				send_network_packet(TEST_FRAME_4, FRAME_SIZE_4, 4); \
+				send_network_packet(TEST_FRAME_5, FRAME_SIZE_5, 5); \
+				send_network_packet(TEST_FRAME_6, FRAME_SIZE_6, 6);\
+				send_network_packet(TEST_FRAME_7, FRAME_SIZE_7, 7);\
+				send_network_packet(TEST_FRAME_8, FRAME_SIZE_8, 8); \
+				send_network_packet(TEST_FRAME_9, FRAME_SIZE_9, 8); \
+				send_network_packet(TEST_FRAME_10, FRAME_SIZE_10, 10); \
+				send_network_packet(TEST_FRAME_11, FRAME_SIZE_11, 11);\
+				send_network_packet(TEST_FRAME_12, FRAME_SIZE_12, 12); \
+			end\
+			\
+			// =============================================================================\
+			// THREAD 2: AXI Slave Protocol Emulation (Multi-Burst & Dynamic Packet Support)\
+			// =============================================================================\
+			begin : axi_slave_emulation\
+				int total_bytes_expected;\
+				int bytes_received_for_pkt;\
+\
+				// Loop through the sequence of injected packets (1 to 7)\
+				for (int p = 1; p <= 12; p++) begin : packet_loop\
+										\
+					// --- 1. Set dynamic expectations based on packet index ---\
+					case(p)\
+						1: total_bytes_expected = FRAME_SIZE_1 - IP_BASE_OFFSET;\
+						2: total_bytes_expected = FRAME_SIZE_2 - IP_BASE_OFFSET;\
+						3: total_bytes_expected = FRAME_SIZE_3 - IP_BASE_OFFSET;\
+						4: total_bytes_expected = 0; // Rejected: Non-IP (ARP)\
+						5: total_bytes_expected = 0; // Rejected: No mapped address\
+						6: total_bytes_expected = FRAME_SIZE_6 - IP_BASE_OFFSET;\
+						7: total_bytes_expected = FRAME_SIZE_7 - IP_BASE_OFFSET; // Large segmented packet\
+						8: total_bytes_expected = FRAME_SIZE_8 - IP_BASE_OFFSET;\
+						9: total_bytes_expected = FRAME_SIZE_9 - IP_BASE_OFFSET;\
+						10: total_bytes_expected = FRAME_SIZE_10 - IP_BASE_OFFSET;\
+						11: total_bytes_expected = 0; // Rejected: No mapped address\
+						12: total_bytes_expected = FRAME_SIZE_12 - IP_BASE_OFFSET; // 4040 bytes\
+						default: total_bytes_expected = 0;\
+					endcase\
+\
+					bytes_received_for_pkt = 0;\
+					capture_idx = 0; // Reset global buffer index for the new packet\
+\
+					// --- 2. Handle Rejection vs. Successful Transfer ---\
+					if (total_bytes_expected == 0) begin : handle_rejection\
+						// For rejected packets, wait for the DUT to pulse an error signal\
+					end \
+					else begin : handle_transfer\
+						// Loop continues until the full packet payload is received across all bursts\
+						while (bytes_received_for_pkt < total_bytes_expected) begin : axi_burst_loop\
+							\
+							// Wait for AWVALID from DUT\
+							wait(axi_desc_q.aw.valid == 1'b1);\
+\
+							// --- AW Phase (Address Handshake) ---\
+							axi_desc_i.aw.ready <= 1'b1;\
+							@(posedge clk);\
+							while (!axi_desc_q.aw.valid) @(posedge clk); \
+							$display("[%0t] [AXI_AW] Transaction Start: Addr=0x%h, Len=%0d", \
+									 $time, axi_desc_q.aw.addr, axi_desc_q.aw.len);\
+							axi_desc_i.aw.ready <= 1'b0;\
+\
+							// --- W Phase (Data Capture) ---\
+							axi_desc_i.w.ready <= 1'b1;\
+							forever begin\
+								@(posedge clk);\
+								if (axi_desc_q.w.valid && axi_desc_i.w.ready) begin\
+									// Iterate through bytes in the bus word\
+									for (int k = 0; k < BUS_WIDTH_BYTES; k++) begin\
+										if (axi_desc_q.w.strb[k]) begin\
+											captured_data[capture_idx] = axi_desc_q.w.data[k*8 +: 8];\
+											capture_idx++;\
+											bytes_received_for_pkt++;\
+										end\
+									end\
+									// Break W-phase loop on AXI LAST signal\
+									if (axi_desc_q.w.last) break;\
+								end\
+							end\
+							axi_desc_i.w.ready <= 1'b0;\
+\
+							// --- B Phase (Write Response) ---\
+							axi_desc_i.b.valid <= 1'b1;\
+							axi_desc_i.b.resp  <= OKAY; // Assume slave is always OKAY\
+							while (!axi_desc_q.b.ready) @(posedge clk);\
+							@(posedge clk);\
+							axi_desc_i.b.valid <= 1'b0;\
+							\
+							$display("[%0t] [AXI_B] Burst End. Progress: %0d/%0d bytes", \
+									 $time, bytes_received_for_pkt, total_bytes_expected);\
+						end : axi_burst_loop\
+\
+						// --- 3. Scoreboard: Integrity Check for the full packet ---\
+						case(p)\
+							1:  check_packet_integrity(TEST_FRAME_1,  FRAME_SIZE_1,  capture_idx, "P1 (IPv4 / Port 80)");\
+							2:  check_packet_integrity(TEST_FRAME_2,  FRAME_SIZE_2,  capture_idx, "P2 (IPv4 / Port 443)");\
+							3:  check_packet_integrity(TEST_FRAME_3,  FRAME_SIZE_3,  capture_idx, "P3 (IPv6 / Port 443)");\
+							6:  check_packet_integrity(TEST_FRAME_6,  FRAME_SIZE_6,  capture_idx, "P6 (IPv4 / Port 80))");\
+							7:  check_packet_integrity(TEST_FRAME_7,  FRAME_SIZE_7,  capture_idx, "P7 (Large IPv4)");\
+							8:  check_packet_integrity(TEST_FRAME_8,  FRAME_SIZE_8,  capture_idx, "P8 (IPv4 / Port 80)");\
+							9:  check_packet_integrity(TEST_FRAME_9,  FRAME_SIZE_9,  capture_idx, "P9 (IPv6 / TCP)");\
+							10: check_packet_integrity(TEST_FRAME_10, FRAME_SIZE_10, capture_idx, "P10 (Large IPv4)");\
+							12: check_packet_integrity(TEST_FRAME_12, FRAME_SIZE_12, capture_idx, "P12 (Jumbo Stress)");\
+						endcase\
+					end : handle_transfer\
+					\
+					// Short delay between packets to allow DUT to clear state\
+					@(posedge clk); \
+					\
+				end : packet_loop\
+			end\
+		join\
+\
+		disable fork;\
+\
+		$display("[%0t] TB: Simulation Finished...", $time, error_q, dummy_read_bit);\
+		repeat(10) @(posedge clk);\
+		\
+		// ============================================================\
+		// Final Scoreboard Display\
+		// ============================================================\
+		disable fork;\
+\
+		$display("---------------------------------------------------------");\
+		$display("       FINAL SCOREBOARD SUMMARY - NetAXI Project");\
+		$display("---------------------------------------------------------");\
+		$display(" Total Packets Injected:    %0d", total_injected);\
+		$display(" Successful AXI Transfers:  %0d", total_success);\
+		$display(" Intentional DUT Rejects:   %0d", total_rejections);\
+		$display("---------------------------------------------------------");\
+		\
+		// Final overall status\
+		if (total_success + total_rejections == total_injected) begin\
+			$display("\\033[0;32m FINAL STATUS: ALL TESTS PASSED (100%% Integrity)\\033[0m");\
+		end else begin\
+			$display("\\033[0;31m FINAL STATUS: TEST FAILED (Mismatch in counts)\\033[0m");\
+		end\
+		$display("---------------------------------------------------------");\
+\
+		$display("[%0t] TB: Simulation Finished...", $time);\
+		repeat(10) @(posedge clk);\
+		$finish;\
+		\
+		$finish;\
+\
+		end\
+	\
+	// ============================================================\
+	// Tasks\
+	// ============================================================\
+	\
+	task static send_network_packet(\
+			input logic [7:0] frame_data [],\
+			input int frame_size,\
+			input int pkt_id  \
+		);\
+					\
+			total_injected++; // Increment global counter\
+			\
+			@(posedge clk);\
+			\
+			net_in_valid <= 1'b1;\
+			wait(net_in_ready == 1'b1);\
+			\
+			for (int i = 0; i < frame_size; i = i + BUS_WIDTH_BYTES) begin\
+				if (error_q == 3'd4 || error_q == 3'd5) begin\
+					$display("\\033[0;33m[%0t] [DUT_REJECT] Packet #%0d failed! Error: %0d (%s) at byte offset: %0d\\033[0m", \
+							$time, pkt_id, error_q, (error_q == 3'd4) ? "NON_IP_PROTOCOL" : "NO_MAPPED_DST_ADDR", i);\
+					total_rejections++; // Increment when a packet is intentionally dropped by DUT\
+					net_in_valid <= 1'b0;\
+					bus          <= '0;\
+					return; // Exit the loop but allow the task to finish gracefully\
+				end\
+\
+				for (int j = 0; j < BUS_WIDTH_BYTES; j++) begin\
+					bus[j*8 +: 8] <= (i + j < frame_size) ? frame_data[i+j] : 8'h00;\
+				end\
+				@(posedge clk); // Allow master to take data\
+				while (!net_in_ready) @(posedge clk);\
+			end\
+			net_in_valid <= 1'b0;\
+			bus          <= '0;\
+	endtask\
+\
+	// ============================================================\
+	// Task: check_packet_integrity\
+	// Description: Compares captured AXI data against a reference frame\
+	// ============================================================\
+	task automatic check_packet_integrity( // Changed to automatic\
+		const ref logic [7:0] ref_frame [],    \
+		input int         ref_size,        \
+		input int         actual_count,    \
+		input string      pkt_name         \
+	);\
+		// --- 1. Declarations (Must be at the TOP of the task) ---\
+		int match_count;      // Renamed from 'matches' to avoid reserved keyword error\
+		int expected_len;\
+		\
+		// --- 2. Procedural Statements (Assignment/Logic) ---\
+		match_count = 0;      // Explicit initialization inside the task\
+		expected_len = ref_size - IP_BASE_OFFSET;\
+\
+		if (actual_count != expected_len) begin\
+			$display("\\033[0;31m[%0t] [ERROR] Length Mismatch! Expected: %0d, Got: %0d\\033[0m", \
+					 $time, expected_len, actual_count);\
+		end\
+\
+		for (int i = 0; i < actual_count; i++) begin\
+			if (i + IP_BASE_OFFSET < ref_size) begin\
+				if (captured_data[i] === ref_frame[IP_BASE_OFFSET + i]) begin\
+					match_count++;\
+				end else begin\
+					$display("\\033[0;31m[%0t] [MISMATCH] Byte %0d | Expected: 0x%h, Got: 0x%h\\033[0m", \
+							 $time, i, ref_frame[IP_BASE_OFFSET + i], captured_data[i]);\
+				end\
+			end\
+		end\
+\
+		if (match_count == expected_len && actual_count == expected_len) begin\
+			$display("\\033[0;32m[%0t] [SUCCESS] %s matched perfectly! (%0d/%0d bytes)\\033[0m", \
+					 $time, pkt_name, match_count, expected_len);\
+			total_success++; // Increment successful matches\
+		end else begin\
+			$display("\\033[0;31m[%0t] [FAILURE] %s failed check. Matches: %0d/%0d\\033[0m", \
+					 $time, pkt_name, match_count, expected_len);\
+		end\
+	endtask\
+\
+endmodule}

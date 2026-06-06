@@ -1,0 +1,648 @@
+{\rtf1\ansi\ansicpg1252\cocoartf2822
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\paperw11900\paperh16840\margl1440\margr1440\vieww11520\viewh8400\viewkind0
+\pard\tx720\tx1440\tx2160\tx2880\tx3600\tx4320\tx5040\tx5760\tx6480\tx7200\tx7920\tx8640\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 /*------------------------------------------------------------------------------\
+ * File          : Packages.v\
+ * Project       : RTL\
+ * Author        : epchja\
+ * Creation date : Mar 22, 2026\
+ * Description   :\
+ *------------------------------------------------------------------------------*/\
+\
+/***************************************\
+ * System Parameters\
+ ****************************************/\
+\
+package system_params_pkg;\
+	\
+	localparam int unsigned BUS_WIDTH_BYTES = 4;\
+	localparam int unsigned WORD_SIZE_BYTES = 4;\
+	localparam int unsigned BITS_PER_BYTE = 8;\
+	localparam int unsigned BITS_PER_WORD = WORD_SIZE_BYTES * BITS_PER_BYTE;\
+	localparam int unsigned BITS_PER_BUS  = BUS_WIDTH_BYTES * BITS_PER_BYTE;\
+	localparam int unsigned ADDR_W = 32;\
+	\
+	typedef logic [ADDR_W-1:0] addr_t;\
+	\
+endpackage\
+\
+/***************************************\
+ * Network Parameters\
+ ****************************************/\
+\
+\
+package net_params_pkg;\
+	\
+	import system_params_pkg::*;\
+	\
+	// Net layer sizes in bytes\
+	localparam int unsigned PHYS_HDR_SIZE     = 8;\
+	localparam int unsigned ETH_HDR_SIZE      = 14;\
+	localparam int unsigned IPV4_HDR_MIN_SIZE = 20;\
+	localparam int unsigned IPV4_HDR_MAX_SIZE = 60;\
+	localparam int unsigned IPV6_HDR_SIZE     = 40;\
+	\
+	// Net layer base offsets in bytes (from start of physical frame)\
+	localparam int unsigned ETH_BASE_OFFSET = PHYS_HDR_SIZE;\
+	localparam int unsigned IP_BASE_OFFSET  = ETH_BASE_OFFSET + ETH_HDR_SIZE;\
+	// Transport base depends on IP version + header length (computed at runtime)\
+	\
+	// IP layer alignment\
+	localparam bit		  	IP_BASE_NEEDS_ALIGN  = (IP_BASE_OFFSET % BUS_WIDTH_BYTES != 0);\
+	localparam int unsigned IP_BASE_ALIGN_NEEDED = IP_BASE_OFFSET % BUS_WIDTH_BYTES;\
+	localparam int unsigned ALIGN_IP_BASE_OFFSET = IP_BASE_OFFSET - (IP_BASE_OFFSET % BUS_WIDTH_BYTES);\
+	\
+	// Net fields to be extracted\
+	// * Data-link layer\
+	localparam int unsigned ETH_TYPE_LEN_BIT_OFFSET    = 12 * BITS_PER_BYTE;\
+	localparam int unsigned ETH_TYPE_LEN_BIT_SIZE      = 2  * BITS_PER_BYTE;\
+	localparam int unsigned ETH_TYPE_LEN_ABS_LAST_BYTE = IP_BASE_OFFSET - 1;\
+	\
+	// * ETH types are 2 bytes\
+	localparam logic [15:0] ETH_TYPE_IPV4 = 16'h0800;\
+	localparam logic [15:0] ETH_TYPE_IPV6 = 16'h86DD;\
+	\
+	// * IP layer\
+	localparam int unsigned IP4_IHL_BIT_OFFSET          = 4;\
+	localparam int unsigned IP4_IHL_BIT_SIZE            = 4;\
+	localparam int unsigned IP4_TOTAL_LEN_BIT_OFFSET    = 16;\
+	localparam int unsigned IP4_TOTAL_LEN_BIT_SIZE      = 16;\
+	localparam int unsigned IP4_TOTAL_LEN_BIT_LAST_BYTE = 26;\
+	localparam int unsigned IP6_PAYLOAD_LEN_BIT_OFFSET  = 32;\
+	localparam int unsigned IP6_PAYLOAD_LEN_BIT_SIZE    = 16;\
+	localparam int unsigned IP6_PAYLOAD_LAST_BYTE       = 28;\
+	\
+	// * Transport layer\
+	localparam int unsigned TRN_DEST_PORT_BYTE_OFFSET = 2;\
+	localparam int unsigned TRN_DEST_PORT_BIT_OFFSET  = TRN_DEST_PORT_BYTE_OFFSET * BITS_PER_BYTE;\
+	localparam int unsigned TRN_DEST_PORT_BIT_SIZE    = 16;\
+	localparam int unsigned TRN_DEST_PORT_BYTE_SIZE = 2;\
+	\
+	// Worst case parameters\
+	localparam int unsigned WORST_CASE_PORT_BYTE_NUM 	   = 64;\
+	localparam int unsigned WORST_CASE_PORT_BYTE_NUM_ALIGN = WORST_CASE_PORT_BYTE_NUM - (WORST_CASE_PORT_BYTE_NUM % BUS_WIDTH_BYTES);\
+	localparam int unsigned WORST_CASE_PACKET_SIZE         = 9000;\
+\
+	\
+endpackage\
+\
+/***************************************\
+ * AXI Definition\
+ ***************************************/\
+package axi_desc_pkg;\
+	\
+	import system_params_pkg::*;\
+	\
+	typedef logic [BITS_PER_BUS-1:0] data_t;\
+	typedef logic [BUS_WIDTH_BYTES-1:0] strb_t;\
+	\
+	// Due to alignment, we decrease 2 bus widths from the worst case\
+	localparam int unsigned MAX_BYTES_IN_TRSN = ((256 * BUS_WIDTH_BYTES) - (2 * BUS_WIDTH_BYTES));\
+	\
+	typedef enum logic [1:0] \{\
+		INCR  = 2'd0,\
+		FIXED = 2'd1,\
+		WRAP  = 2'd2\
+	\} Burst;\
+	\
+	typedef enum logic [1:0] \{\
+		OKAY   = 2'd0,\
+		EXOKEY = 2'd1,\
+		SLVERR = 2'd2,\
+		DECERR = 2'd3\
+	\} Resp;\
+	\
+	typedef struct packed \{\
+		logic       valid;\
+		logic       ready;\
+		logic [2:0] size;\
+		logic [7:0] len;\
+		addr_t      addr;\
+		Burst       burst;\
+	\} axi_aw_desc_t;\
+	\
+	typedef struct packed \{\
+		logic  valid;\
+		logic  ready;\
+		data_t data;\
+		logic  last;\
+		strb_t strb;\
+	\} axi_w_desc_t;\
+	\
+	typedef struct packed \{\
+		logic        valid;\
+		logic        ready;\
+		Resp         resp;\
+		logic [31:0] id;\
+	\} axi_b_desc_t;\
+	\
+	typedef struct packed \{\
+		axi_aw_desc_t aw;\
+		axi_w_desc_t  w;\
+		axi_b_desc_t  b;\
+	\} axi_desc_t;\
+	\
+endpackage\
+\
+/***************************************\
+ * Port to Addr Mapping\
+ ***************************************/\
+\
+package port_to_addr;\
+	\
+	import system_params_pkg::*;\
+		\
+	typedef struct packed \{\
+		addr_t addr;\
+		logic  valid;\
+	\} port_map_entry_t;\
+	\
+endpackage\
+\
+/***************************************\
+ * NetAXI Package\
+ ***************************************/\
+\
+package NetAXI_pkt;\
+	\
+	import system_params_pkg::*;\
+	import net_params_pkg::*;\
+	\
+	localparam int unsigned BATCH_BUF_BYTES     = WORST_CASE_PORT_BYTE_NUM + 16;\
+\
+	typedef logic [$clog2(BATCH_BUF_BYTES):0] 		 buf_idx_t;\
+	typedef logic [$clog2(WORST_CASE_PACKET_SIZE):0] pkt_len_t;\
+\
+	localparam buf_idx_t BATCH_BUF_BYTES_VEC = buf_idx_t'(BATCH_BUF_BYTES);\
+	localparam buf_idx_t BUS_WIDTH_BYTES_VEC = buf_idx_t'(BUS_WIDTH_BYTES);\
+\
+	typedef enum logic [2:0] \{\
+		OK		   			= 3'd0,\
+		B_EXOKEY 			= 3'd1,\
+		B_SLVERR 			= 3'd2,\
+		B_DECERR 			= 3'd3, \
+		NON_IP_PROTOCOL 	= 3'd4,\
+		NO_MAPPED_DST_ADDR 	= 3'd5,\
+		B_OKAY				= 3'd6\
+	\} error_t;\
+\
+	typedef enum logic [1:0] \{\
+		PREP_XFER,\
+		SEND_AW,\
+		SEND_W,\
+		SEND_B\
+	\} axi_state_t;\
+\
+	typedef enum logic [1:0] \{\
+		WAIT,\
+		DECODE,\
+		FINISH\
+	\} net_state_t;\
+\
+	typedef struct packed \{\
+		error_t      err;\
+		logic [31:0] dst_addr;\
+		logic [31:0] size;\
+		buf_idx_t    start_idx;\
+		buf_idx_t 	 start_send_idx;\
+	\} pkt_desc_t;\
+	\
+endpackage\
+\
+\
+/***************************************\
+ * Test Packets\
+ ***************************************/\
+`ifndef SYNTHESIS\
+package packet_library_pkg;\
+	typedef logic [7:0] packet_t [];\
+	\
+	// Initialize Packet 1 Data\
+	// Total size: 62 bytes\
+	const int FRAME_SIZE_1 = 62;\
+	const packet_t TEST_FRAME_1 = '\{\
+		// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header (Preamble / Start Frame Delimiter) ---\
+		8'hAA, 8'hBB, 8'hCC, 8'hDD, 8'hEE, 8'hFF, 8'h11, 8'h22,\
+\
+		// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header (L2) ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, // Destination MAC\
+		8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F, // Source MAC\
+		8'h08, 8'h00,                             // [EXTRACTED] EtherType: 0x0800 (IPv4)\
+\
+		// --- 22\uc0\u65533 \u65533 \u65533 41: IPv4 Header (L3) ---\
+		8'h45, 8'h00,                             // Version (4) & IHL (5)\
+		8'h00, 8'h28,                             // [EXTRACTED] Total Length: 40 bytes (Used for AXI burst calculation)\
+		8'h12, 8'h34,                             // Identification\
+		8'h40, 8'h00,                             // Flags (Don't Fragment) & Fragment Offset\
+		8'h40,                                    // Time to Live (TTL)\
+		8'h06,                                    // [EXTRACTED] Protocol: 6 (TCP)\
+		8'h00, 8'h00,                             // Header Checksum\
+		8'hC0, 8'hA8, 8'h01, 8'h0A,               // Source IP: 192.168.1.10\
+		8'hC0, 8'hA8, 8'h01, 8'h14,               // [EXTRACTED] Destination IP\
+\
+		// --- 42\uc0\u65533 \u65533 \u65533 61: TCP Header (L4) ---\
+		8'h1F, 8'h90,                             // Source Port: 8080\
+		8'h00, 8'h50,                             // [EXTRACTED] Destination Port: 80 (HTTP) -> Maps to AWADDR\
+		8'h11, 8'h22, 8'h33, 8'h44,               // Sequence Number\
+		8'h55, 8'h66, 8'h77, 8'h88,               // Acknowledgment Number\
+		8'h50,                                    // Data Offset (20 bytes)\
+		8'h18,                                    // Flags (PSH, ACK)\
+		8'h40, 8'h00,                             // Window Size\
+		8'h00, 8'h00,                             // Checksum\
+		8'h00, 8'h00                              // Urgent Pointer\
+	\};\
+	\
+	// Initialize Packet 2 Data (Port 443, longer burst)\
+	const int FRAME_SIZE_2 = 102;\
+	const packet_t TEST_FRAME_2 = '\{\
+			// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header (L1/Preamble) ---\
+			8'h55, 8'h55, 8'h55, 8'h55, 8'hD5, 8'h00, 8'h01, 8'h02,\
+\
+			// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header (L2) ---\
+			8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, // Destination MAC\
+			8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F, // Source MAC\
+			8'h08, 8'h00,                             // [EXTRACT] EtherType: 0x0800 (IPv4) - Verified by Parser\
+\
+			// --- 22\uc0\u65533 \u65533 \u65533 41: IPv4 Header (L3) ---\
+			8'h45, 8'h00,                             // Version (4) & IHL (5)\
+			8'h00, 8'h50,                             // [EXTRACT] Total Length: 80 bytes (used for AXI burst calculation)\
+			8'hAB, 8'hCD,                             // Identification\
+			8'h40, 8'h00,                             // Flags (Don't Fragment) & Fragment Offset\
+			8'h40,                                    // Time to Live (TTL)\
+			8'h06,                                    // [EXTRACT] Protocol: 6 (TCP) - Verified by Parser\
+			8'h00, 8'h00,                             // Header Checksum\
+			8'h0A, 8'h00, 8'h00, 8'h01,               // Source IP: 10.0.0.1\
+			8'h0A, 8'h00, 8'h00, 8'h02,               // [EXTRACT] Destination IP (often used for routing logic)\
+\
+			// --- 42\uc0\u65533 \u65533 \u65533 61: TCP Header (L4) ---\
+			8'hD0, 8'h0D,                             // Source Port: 53261\
+			8'h01, 8'hBB,                             // [EXTRACT] Destination Port: 443 (HTTPS) - Used for Port Mapping\
+			8'hDE, 8'hAD, 8'hBE, 8'hEF,               // Sequence Number\
+			8'h00, 8'h00, 8'h00, 8'h00,               // Acknowledgment Number\
+			8'h50,                                    // Data Offset (20 bytes TCP header)\
+			8'h02,                                    // Flags (SYN)\
+			8'hFF, 8'hFF,                             // Window Size\
+			8'h00, 8'h00,                             // Checksum\
+			8'h00, 8'h00,                             // Urgent Pointer\
+\
+			// --- 62\uc0\u65533 \u65533 \u65533 101: Payload (The actual data to be written to AXI) ---\
+			8'hDE, 8'hAD, 8'hBE, 8'hEF, 8'h11, 8'h22, 8'h33, 8'h44,\
+			8'h55, 8'h66, 8'h77, 8'h88, 8'h99, 8'hAA, 8'hBB, 8'hCC,\
+			8'hDD, 8'hEE, 8'hFF, 8'h00, 8'h11, 8'h22, 8'h33, 8'h44,\
+			8'h55, 8'h66, 8'h77, 8'h88, 8'h99, 8'hAA, 8'hBB, 8'hCC,\
+			8'hDD, 8'hEE, 8'hFF, 8'h00, 8'hAA, 8'hBB, 8'hCC, 8'hDD\
+		\};\
+	\
+	// Initialize Packet 3 Data\
+	// Total size: 118 bytes (22 Eth + 40 IP + 56 Payload)\
+	const int FRAME_SIZE_3 = 118;\
+	const packet_t TEST_FRAME_3 = '\{\
+		// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header (L1/Preamble) ---\
+		8'h55, 8'h55, 8'h55, 8'h55, 8'hD5, 8'h00, 8'h01, 8'h02,\
+\
+		// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header (L2) ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, // Destination MAC\
+		8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F, // Source MAC\
+		8'h86, 8'hDD,                             // [EXTRACT] EtherType: 0x86DD (IPv6)\
+\
+		// --- 22\uc0\u65533 \u65533 \u65533 61: IPv6 Header (40 bytes) ---\
+		8'h60, 8'h00, 8'h00, 8'h00,               // Version 6, Traffic Class, Flow Label\
+		8'h00, 8'h38,                             // [FIXED] Payload Length: 56 bytes (0x38)\
+		8'h06,                                    // Next Header: 6 (TCP)\
+		8'h40,                                    // Hop Limit\
+		// Source Address (16 bytes)\
+		8'hfe, 8'h80, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h02, 8'h15, 8'h5d, 8'hff, 8'hfe, 8'h94, 8'h01, 8'h02,\
+		// Destination Address (16 bytes)\
+		8'h20, 8'h01, 8'h0d, 8'hb8, 8'h85, 8'ha3, 8'h00, 8'h00, 8'h00, 8'h00, 8'h8a, 8'h2e, 8'h03, 8'h70, 8'h73, 8'h34,\
+\
+		// --- 62\uc0\u65533 \u65533 \u65533 81: TCP Header (20 bytes) ---\
+		8'h00, 8'h50,                             // Source Port: 80\
+		8'h01, 8'hBB,                             // [EXTRACT] Destination Port: 443 (HTTPS)\
+		8'hDE, 8'hAD, 8'hBE, 8'hEF,               // Sequence Number\
+		8'h00, 8'h00, 8'h00, 8'h00,               // Acknowledgment Number\
+		8'h50, 8'h02, 8'hFF, 8'hFF,               // Offset, Flags (SYN), Window\
+		8'h00, 8'h00, 8'h00, 8'h00,               // Checksum, Urgent Pointer\
+\
+		// --- 82\uc0\u65533 \u65533 \u65533 117: Dummy Payload (36 bytes) ---\
+		8'h11, 8'h22, 8'h33, 8'h44, 8'h55, 8'h66, 8'h77, 8'h88,\
+		8'h99, 8'hAA, 8'hBB, 8'hCC, 8'hDD, 8'hEE, 8'hFF, 8'h00,\
+		8'h11, 8'h22, 8'h33, 8'h44, 8'h55, 8'h66, 8'h77, 8'h88,\
+		8'h99, 8'hAA, 8'hBB, 8'hCC, 8'hDD, 8'hEE, 8'hFF, 8'h00,\
+		8'hAA, 8'hBB, 8'hCC, 8'hDD\
+	\};\
+	\
+	// Initialize Packet 4 Data (ARP - Non-IP EtherType)\
+	const int FRAME_SIZE_4 = 64;\
+	const packet_t TEST_FRAME_4 = '\{\
+		// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header ---\
+		8'hAA, 8'hAA, 8'hAA, 8'hAA, 8'hAA, 8'hAA, 8'hAA, 8'hAB,\
+\
+		// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header ---\
+		8'hFF, 8'hFF, 8'hFF, 8'hFF, 8'hFF, 8'hFF, // Broadcast MAC\
+		8'h00, 8'h0C, 8'h29, 8'h3E, 8'h5D, 8'hAB, // Source MAC\
+		8'h08, 8'h06,                             // [EXTRACT] EtherType: 0x0806 (ARP) - Expected error\
+\
+		// --- 22\uc0\u65533 \u65533 \u65533 49: ARP Payload (28 bytes) ---\
+		8'h00, 8'h01, 8'h08, 8'h00, 8'h06, 8'h04, 8'h00, 8'h01,\
+		8'h00, 8'h0C, 8'h29, 8'h3E, 8'h5D, 8'hAB, 8'hC0, 8'hA8, 8'h01, 8'h01, // Sender Info\
+		8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'hC0, 8'hA8, 8'h01, 8'h0A,  // Target Info\
+		8'hff, 8'hff, 8'hff, 8'hff, 8'hff, 8'hff, 8'hff, 8'hff, 8'hff, 8'hff, // Extra Padding Info\
+\
+		// --- Padding to reach 64 bytes ---\
+		8'h00, 8'h00, 8'h00, 8'h00\
+	\};\
+	\
+	// Initialize Packet 5 Data (Valid IPv4, Unmapped Port 22)\
+	const int FRAME_SIZE_5 = 64;\
+	const packet_t TEST_FRAME_5 = '\{\
+		// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header ---\
+		8'hAA, 8'hBB, 8'hCC, 8'hDD, 8'hEE, 8'hFF, 8'h11, 8'h22,\
+\
+		// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, 8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F,\
+		8'h08, 8'h00,                             // [EXTRACT] EtherType: 0x0800 (IPv4)\
+\
+		// --- 22\uc0\u65533 \u65533 \u65533 41: IPv4 Header ---\
+		8'h45, 8'h00, 8'h00, 8'h28, 8'h12, 8'h34, 8'h40, 8'h00,\
+		8'h40, 8'h06, 8'h00, 8'h00, 8'hC0, 8'hA8, 8'h01, 8'h0A, 8'hC0, 8'hA8, 8'h01, 8'h14,\
+\
+		// --- 42\uc0\u65533 \u65533 \u65533 61: TCP Header (Dest Port: 22) ---\
+		8'h1F, 8'h90,                             // Source Port: 8080\
+		8'h00, 8'h16,                             // [EXTRACT] Destination Port: 22 (SSH) - NOT mapped in port_to_addr\
+		8'h11, 8'h22, 8'h33, 8'h44, 8'h55, 8'h66, 8'h77, 8'h88,\
+		8'h50, 8'h18, 8'h40, 8'h00, 8'hF6, 8'hF6, 8'hF6, 8'hF6,\
+		\
+		// --- Padding to reach 64 bytes ---\
+		8'hF6, 8'hF6\
+	\};\
+	\
+	\
+	// Initialize Packet 6 Data\
+	// Total size: 62 bytes\
+	const int FRAME_SIZE_6 = 62;\
+	const packet_t TEST_FRAME_6 = '\{\
+		// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header (Preamble / Start Frame Delimiter) ---\
+		8'hAA, 8'hBB, 8'hCC, 8'hDD, 8'hEE, 8'hFF, 8'h11, 8'h22,\
+\
+		// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header (L2) ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, // Destination MAC\
+		8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F, // Source MAC\
+		8'h08, 8'h00,                             // [EXTRACTED] EtherType: 0x0800 (IPv4)\
+\
+		// --- 22\uc0\u65533 \u65533 \u65533 41: IPv4 Header (L3) ---\
+		8'h45, 8'h00,                             // Version (4) & IHL (5)\
+		8'h00, 8'h28,                             // [EXTRACTED] Total Length: 40 bytes (Used for AXI burst calculation)\
+		8'h12, 8'h34,                             // Identification\
+		8'h40, 8'h00,                             // Flags (Don't Fragment) & Fragment Offset\
+		8'h40,                                    // Time to Live (TTL)\
+		8'h06,                                    // [EXTRACTED] Protocol: 6 (TCP)\
+		8'h00, 8'h00,                             // Header Checksum\
+		8'hC0, 8'hA8, 8'h01, 8'h0A,               // Source IP: 192.168.1.10\
+		8'hC0, 8'hA8, 8'h01, 8'h14,               // [EXTRACTED] Destination IP\
+\
+		// --- 42\uc0\u65533 \u65533 \u65533 61: TCP Header (L4) ---\
+		8'h1F, 8'h90,                             // Source Port: 8080\
+		8'h00, 8'h50,                             // [EXTRACTED] Destination Port: 80 (HTTP) -> Maps to AWADDR\
+		8'h11, 8'h22, 8'h33, 8'h44,               // Sequence Number\
+		8'h55, 8'h66, 8'h77, 8'h88,               // Acknowledgment Number\
+		8'h50,                                    // Data Offset (20 bytes)\
+		8'h18,                                    // Flags (PSH, ACK)\
+		8'h40, 8'h00,                             // Window Size\
+		8'h00, 8'h00,                             // Checksum\
+		8'h00, 8'h00                              // Urgent Pointer\
+	\};\
+	\
+	\
+	\
+	// Initialize Packet 7 Data (Large Segmented Packet)\
+	// Total size: 1102 bytes\
+	// Total IPv4 Length: 1080 bytes (0x0438) -> Requires multiple AXI bursts\
+	const int FRAME_SIZE_7 = 1102;\
+	const packet_t TEST_FRAME_7 = \{>>8\{\
+		// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header (L1/Preamble) ---\
+		8'h55, 8'h55, 8'h55, 8'h55, 8'h55, 8'h55, 8'h55, 8'hD5,\
+\
+		// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header (L2) ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, // Destination MAC\
+		8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F, // Source MAC\
+		8'h08, 8'h00,                             // [EXTRACT] EtherType: 0x0800 (IPv4)\
+\
+		// --- 22\uc0\u65533 \u65533 \u65533 41: IPv4 Header (L3) ---\
+		8'h45, 8'h00,                             // Version (4) & IHL (5)\
+		8'h04, 8'h38,                             // [EXTRACT] Total Length: 1080 bytes (0x0438)\
+		8'h12, 8'h34,                             // Identification\
+		8'h40, 8'h00,                             // Flags (Don't Fragment) & Fragment Offset\
+		8'h40,                                    // Time to Live (TTL)\
+		8'h06,                                    // [EXTRACT] Protocol: 6 (TCP)\
+		8'h00, 8'h00,                             // Header Checksum\
+		8'hC0, 8'hA8, 8'h01, 8'h0A,               // Source IP: 192.168.1.10\
+		8'hC0, 8'hA8, 8'h01, 8'h14,               // [EXTRACT] Destination IP\
+\
+		// --- 42\uc0\u65533 \u65533 \u65533 61: TCP Header (L4) ---\
+		8'h1F, 8'h90,                             // Source Port: 8080\
+		8'h00, 8'h50,                             // [EXTRACT] Destination Port: 80 (HTTP) -> Maps to AWADDR\
+		8'h00, 8'h00, 8'h00, 8'h01,               // Sequence Number\
+		8'h00, 8'h00, 8'h00, 8'h00,               // Acknowledgment Number\
+		8'h50,                                    // Data Offset (20 bytes)\
+		8'h18,                                    // Flags (PSH, ACK)\
+		8'hFF, 8'hFF,                             // Window Size\
+		8'h00, 8'h00,                             // Checksum\
+		8'h00, 8'h00,                             // Urgent Pointer\
+\
+		// --- 62\uc0\u65533 \u65533 \u65533 1101: Payload (1040 bytes of data) ---\
+		// Using a pattern to easily track bytes: 00, 01, 02... FF, 00...\
+		// Transaction 1 will take the first 1024 bytes (including headers)\
+		// Transaction 2 will take the remaining 78 bytes\
+		\
+		// --- First 64 bytes of payload (up to byte 125 total) ---\
+		8'h00, 8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, 8'h07,\
+		8'h08, 8'h09, 8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F,\
+		8'h10, 8'h11, 8'h12, 8'h13, 8'h14, 8'h15, 8'h16, 8'h17,\
+		8'h18, 8'h19, 8'h1A, 8'h1B, 8'h1C, 8'h1D, 8'h1E, 8'h1F,\
+		8'h20, 8'h21, 8'h22, 8'h23, 8'h24, 8'h25, 8'h26, 8'h27,\
+		8'h28, 8'h29, 8'h2A, 8'h2B, 8'h2C, 8'h2D, 8'h2E, 8'h2F,\
+		8'h30, 8'h31, 8'h32, 8'h33, 8'h34, 8'h35, 8'h36, 8'h37,\
+		8'h38, 8'h39, 8'h3A, 8'h3B, 8'h3C, 8'h3D, 8'h3E, 8'h3F,\
+\
+		// --- Middle section placeholder (imagine 896 bytes of 8'hAA here) ---\
+		// For the sake of the example, we'll repeat a recognizable block\
+		// to fill the gap between byte 126 and byte 1022\
+		\{896\{8'hAA\}\}, \
+\
+		// --- Final 80 bytes of payload (crossing the 1024 boundary) ---\
+		// These bytes will likely trigger the second AXI transaction\
+		8'hB0, 8'hB1, 8'hB2, 8'hB3, 8'hB4, 8'hB5, 8'hB6, 8'hB7,\
+		8'hB8, 8'hB9, 8'hBA, 8'hBB, 8'hBC, 8'hBD, 8'hBE, 8'hBF,\
+		8'hC0, 8'hC1, 8'hC2, 8'hC3, 8'hC4, 8'hC5, 8'hC6, 8'hC7,\
+		8'hC8, 8'hC9, 8'hCA, 8'hCB, 8'hCC, 8'hCD, 8'hCE, 8'hCF,\
+		8'hD0, 8'hD1, 8'hD2, 8'hD3, 8'hD4, 8'hD5, 8'hD6, 8'hD7,\
+		8'hD8, 8'hD9, 8'hDA, 8'hDB, 8'hDC, 8'hDD, 8'hDE, 8'hDF,\
+		8'hE0, 8'hE1, 8'hE2, 8'hE3, 8'hE4, 8'hE5, 8'hE6, 8'hE7,\
+		8'hE8, 8'hE9, 8'hEA, 8'hEB, 8'hEC, 8'hED, 8'hEE, 8'hEF,\
+		8'hF0, 8'hF1, 8'hF2, 8'hF3, 8'hF4, 8'hF5, 8'hF6, 8'hF7,\
+		8'hF8, 8'hF9, 8'hFA, 8'hFB, 8'hFC, 8'hFD, 8'hFE, 8'hFF\
+		\}\};\
+	\
+	\
+	\
+	// ============================================================\
+	// Initialize Packet 8: IPv4 TCP (Standard 64 bytes)\
+	// Target: Valid Port 80 -> Address 0xAABB_CCDD\
+	// ============================================================\
+	const int FRAME_SIZE_8 = 64;\
+	const packet_t TEST_FRAME_8 = '\{\
+		// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header ---\
+		8'hAA, 8'hBB, 8'hCC, 8'hDD, 8'hEE, 8'hFF, 8'h11, 8'h22,\
+		// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, 8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F,\
+		8'h08, 8'h00, // IPv4\
+		// --- 22\uc0\u65533 \u65533 \u65533 41: IPv4 Header (Total Len: 42 bytes) ---\
+		8'h45, 8'h00, 8'h00, 8'h2A, 8'h00, 8'h01, 8'h40, 8'h00, 8'h40, 8'h06, 8'h00, 00,\
+		8'hC0, 8'hA8, 8'h01, 8'h0A, 8'hC0, 8'hA8, 8'h01, 8'h14,\
+		// --- 42\uc0\u65533 \u65533 \u65533 61: TCP Header (Dst Port 80) ---\
+		8'hD0, 8'h0D, 8'h00, 8'h50, \
+		8'h00, 8'h00, 8'h00, 8'h01, 8'h00, 8'h00, 8'h00, 8'h00,\
+		8'h50, 8'h02, 8'h20, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00,\
+		// --- 62\uc0\u65533 \u65533 \u65533 63: Padding to reach 64 bytes ---\
+		8'h00, 8'h00\
+	\};\
+\
+	// ============================================================\
+	// Initialize Packet 9: IPv6 TCP (80 bytes)\
+	// Target: Valid Port 443 -> Address 0xDEAF_BEEF\
+	// ============================================================\
+	const int FRAME_SIZE_9 = 82;\
+	const packet_t TEST_FRAME_9 = '\{\
+		// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header ---\
+		8'hAA, 8'hBB, 8'hCC, 8'hDD, 8'hEE, 8'hFF, 8'h11, 8'h22,\
+		// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, 8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F,\
+		8'h86, 8'hDD, // IPv6\
+		// --- 22\uc0\u65533 \u65533 \u65533 61: IPv6 Header (Payload Len: 20 bytes) ---\
+		8'h60, 8'h00, 8'h00, 8'h00, 8'h00, 8'h14, 8'h06, 8'h40,\
+		8'hFE, 8'h80, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h02, 8'h00, 8'h5A, 8'hFF, 8'hFE, 8'hAA, 8'hBB, 8'hCC,\
+		8'hFE, 8'h80, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h00, 8'h02, 8'h00, 8'h5A, 8'hFF, 8'hFE, 8'h11, 8'h22, 8'h33,\
+		// --- 62\uc0\u65533 \u65533 \u65533 81: TCP Header (Dst Port 443) ---\
+		8'hEA, 8'h60, 8'h01, 8'hBB, 8'h00, 8'h00, 8'h00, 8'h01, \
+		8'h00, 8'h00, 8'h00, 8'h00, 8'h50, 8'h02, 8'h20, 8'h00, \
+		8'h00, 8'h00, 8'h00, 8'h00\
+	\};\
+\
+	// ============================================================\
+	// Initialize Packet 10: LARGE IPv4 TCP (200 bytes)\
+	// Target: Port 80 -> Stress test for long AXI Bursts\
+	// ============================================================\
+	const int FRAME_SIZE_10 = 200;\
+	const packet_t TEST_FRAME_10 = '\{\
+		// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header ---\
+		8'hAA, 8'hBB, 8'hCC, 8'hDD, 8'hEE, 8'hFF, 8'h11, 8'h22,\
+		// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, 8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F,\
+		8'h08, 8'h00, // IPv4\
+		// --- 22\uc0\u65533 \u65533 \u65533 41: IPv4 Header (Total Len: 178 bytes) ---\
+		8'h45, 8'h00, 8'h00, 8'hB2, 8'h12, 8'h34, 8'h40, 8'h00, 8'h40, 8'h06, 8'h00, 00,\
+		8'hC0, 8'hA8, 8'h01, 8'h0A, 8'hC0, 8'hA8, 8'h01, 8'h14,\
+		// --- 42\uc0\u65533 \u65533 \u65533 61: TCP Header ---\
+		8'h1F, 8'h90, 8'h00, 8'h50, 8'h11, 8'h22, 8'h33, 8'h44, \
+		8'h55, 8'h66, 8'h77, 8'h88, 8'h50, 8'h18, 8'h40, 8'h00, \
+		8'h00, 8'h00, 8'h00, 8'h00,\
+		// --- 62\uc0\u65533 \u65533 \u65533 199: LARGE PAYLOAD (138 bytes of data) ---\
+		// Byte 62...\
+		8'hDE, 8'hAD, 8'hBE, 8'hEF, 8'hCA, 8'hFE, 8'hBA, 8'hBE,\
+		8'h00, 8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, 8'h07,\
+		8'h08, 8'h09, 8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F,\
+		8'h10, 8'h11, 8'h12, 8'h13, 8'h14, 8'h15, 8'h16, 8'h17,\
+		8'h18, 8'h19, 8'h1A, 8'h1B, 8'h1C, 8'h1D, 8'h1E, 8'h1F,\
+		8'h20, 8'h21, 8'h22, 8'h23, 8'h24, 8'h25, 8'h26, 8'h27,\
+		8'h28, 8'h29, 8'h2A, 8'h2B, 8'h2C, 8'h2D, 8'h2E, 8'h2F,\
+		8'h30, 8'h31, 8'h32, 8'h33, 8'h34, 8'h35, 8'h36, 8'h37,\
+		8'h38, 8'h39, 8'h3A, 8'h3B, 8'h3C, 8'h3D, 8'h3E, 8'h3F,\
+		8'h40, 8'h41, 8'h42, 8'h43, 8'h44, 8'h45, 8'h46, 8'h47,\
+		8'h48, 8'h49, 8'h4A, 8'h4B, 8'h4C, 8'h4D, 8'h4E, 8'h4F,\
+		8'h50, 8'h51, 8'h52, 8'h53, 8'h54, 8'h55, 8'h56, 8'h57,\
+		8'h58, 8'h59, 8'h5A, 8'h5B, 8'h5C, 8'h5D, 8'h5E, 8'h5F,\
+		8'h60, 8'h61, 8'h62, 8'h63, 8'h64, 8'h65, 8'h66, 8'h67,\
+		8'h68, 8'h69, 8'h6A, 8'h6B, 8'h6C, 8'h6D, 8'h6E, 8'h6F,\
+		8'h70, 8'h71, 8'h72, 8'h73, 8'h74, 8'h75, 8'h76, 8'h77,\
+		8'h78, 8'h79, 8'h7A, 8'h7B, 8'h7C, 8'h7D, 8'h7E, 8'h7F,\
+		8'h80, 8'h81 // Byte 199\
+	\};\
+	\
+\
+	// ============================================================\
+	// Initialize Packet 11: IPv4 UDP (72 bytes)\
+	// Target: Unmapped Port 9999 -> Trigger Rejection\
+	// ============================================================\
+	const int FRAME_SIZE_11 = 72;\
+	const packet_t TEST_FRAME_11 = '\{\
+		// --- 0\uc0\u65533 \u65533 \u65533 7: Physical header ---\
+		8'hAA, 8'hBB, 8'hCC, 8'hDD, 8'hEE, 8'hFF, 8'h11, 8'h22,\
+		// --- 8\uc0\u65533 \u65533 \u65533 21: Ethernet Header ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, 8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F,\
+		8'h08, 00, \
+		// --- 22\uc0\u65533 \u65533 \u65533 41: IPv4 Header ---\
+		8'h45, 00, 8'h00, 8'h32, 8'hAB, 8'hCD, 00, 00, 8'h40, 8'h11, 00, 00,\
+		8'hC0, 8'hA8, 8'h01, 8'h01, 8'hC0, 8'hA8, 8'h01, 8'h02,\
+		// --- 42\uc0\u65533 \u65533 \u65533 49: UDP Header (Dst Port 9999 / 0x270F) ---\
+		8'hD0, 8'h0D, 8'h27, 8'h0F, 8'h00, 8'h1E, 00, 00,\
+		// --- 50\uc0\u65533 \u65533 \u65533 71: Random Data Padding ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, 8'h07, 8'h08, \
+		8'h09, 8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F, 8'h10, \
+		8'h11, 8'h12, 8'h13, 8'h14, 8'h15, 8'h16\
+	\};\
+	\
+	\
+	// ============================================================\
+	// Initialize Packet 12: 4060 large packet\
+	// ============================================================\
+	const int FRAME_SIZE_12 = 4058; \
+	const packet_t TEST_FRAME_12 = \{>>8\{\
+		// --- L1: Preamble (8 bytes) ---\
+		8'h55, 8'h55, 8'h55, 8'h55, 8'h55, 8'h55, 8'h55, 8'hD5,\
+\
+		// --- L2: Ethernet Header (14 bytes) ---\
+		8'h01, 8'h02, 8'h03, 8'h04, 8'h05, 8'h06, // Dest MAC\
+		8'h0A, 8'h0B, 8'h0C, 8'h0D, 8'h0E, 8'h0F, // Src MAC\
+		8'h08, 8'h00,                             // EtherType: IPv4\
+\
+		// --- L3: IPv4 Header (20 bytes) ---\
+		8'h45, 8'h00,         // Version=4, IHL=5 | DSCP/ECN\
+		8'h0F, 8'hC8,         // Total Length: 4040 bytes (0x0FC8)\
+		8'hAB, 8'hCD,         // Identification\
+		8'h40, 8'h00,         // Flags (DF)\
+		8'h40, 8'h06,         // TTL (64), Protocol (TCP)\
+		8'h00, 8'h00,         // Checksum (Dummy)\
+		8'hC0, 8'hA8, 8'h01, 8'h01, // Src IP\
+		8'hC0, 8'hA8, 8'h01, 8'h0E, // Dst IP\
+\
+		// --- L4: TCP Header (20 bytes) ---\
+		8'hEA, 8'h60,         // Source Port\
+		8'h08, 8'h01,         // Destination Port: 2049 (0x0801) -> \uc0\u65533 \u65533 \u65533 \u65533 \u65533 \u65533 \u65533 \u65533  \u65533 \u65533 -parse_packet\
+		8'h00, 8'h00, 8'h00, 8'h01, // Seq Num\
+		8'h00, 8'h00, 8'h00, 8'h00, // Ack Num\
+		8'h50, 8'h02,         // Offset (5 words), Flags\
+		8'hFF, 8'hFF, 8'h00, 8'h00, // Window, Checksum\
+		8'h00, 8'h00,         // Urgent Pointer\
+\
+		// --- Payload: 4000 Bytes of Stress! ---\
+		\{4000\{8'h69\}\}\
+\
+//		// --- Tail ---\
+//		8'hDE, 8'hAD\
+	\}\};\
+	\
+\
+endpackage\
+`endif\
+\
+\
+\
+\
+\
+\
+\
+}

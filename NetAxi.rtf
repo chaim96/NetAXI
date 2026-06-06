@@ -1,0 +1,634 @@
+{\rtf1\ansi\ansicpg1252\cocoartf2822
+\cocoatextscaling0\cocoaplatform0{\fonttbl\f0\fswiss\fcharset0 Helvetica;}
+{\colortbl;\red255\green255\blue255;}
+{\*\expandedcolortbl;;}
+\paperw11900\paperh16840\margl1440\margr1440\vieww11520\viewh8400\viewkind0
+\pard\tx720\tx1440\tx2160\tx2880\tx3600\tx4320\tx5040\tx5760\tx6480\tx7200\tx7920\tx8640\pardirnatural\partightenfactor0
+
+\f0\fs24 \cf0 /*------------------------------------------------------------------------------\
+ * File          : NetAXI.sv\
+ * Project       : RTL\
+ * Author        : epchja\
+ * Creation date : Mar 22, 2026\
+ * Description   : Bridges Network packets from a circular buffer to an AXI4 Slave.\
+                   Supports IPv4/IPv6 parsing and port-to-address mapping.\
+ *------------------------------------------------------------------------------*/\
+\
+\
+module NetAXI \
+	import system_params_pkg::*, net_params_pkg::*, axi_desc_pkg::*, port_to_addr::*, NetAXI_pkt::*;\
+(\
+	// Inputs\
+	input  logic                        clk,\
+	input  logic 						rst_n,\
+	input  logic                        net_in_valid,\
+	input  port_map_entry_t             port_to_addr [255:0],\
+	input  logic [BITS_PER_BUS-1:0] 	bus,                \
+	input  axi_desc_t                   axi_desc_i,\
+	\
+	// Outputs\
+	output axi_desc_t                   axi_desc_q,\
+	output logic [2:0]					error_q,\
+	output logic 						net_in_ready\
+);\
+\
+\
+// ============================================================\
+// Wires\
+// ============================================================\
+\
+// General\
+error_t 	 error_d;\
+logic [7:0]  batch_buffer [BATCH_BUF_BYTES-1:0];\
+\
+// Network Logic\
+logic        net_in_handshake;\
+logic [31:0] dst_addr;\
+logic [31:0] data_transfer_size;\
+logic [1:0]  fifo_wptr_q, fifo_rptr_q;\
+logic [2:0]  fifo_count_q;\
+logic        packet_decoded;\
+logic        packet_finished;\
+logic        already_decoded_q;\
+pkt_desc_t   desc_fifo [3:0];\
+pkt_len_t    bytes_so_far_d, bytes_so_far_q;\
+buf_idx_t 	 save_index_q;\
+\
+// AXI FSM\
+axi_state_t  axi_state_q, axi_state_d;\
+axi_desc_t 	 axi_desc_d;\
+logic        slave_out_aw_handshake;\
+logic        slave_out_w_handshake;\
+logic        slave_in_b_handshake;\
+strb_t 		 last_burst_strb_q, last_burst_strb_d;\
+logic [7:0]  burst_left_d, burst_left_q;\
+logic        fifo_rd_en;\
+logic [31:0] trsn_size;\
+logic [31:0] trsn_size_q;\
+buf_idx_t    send_index_q;\
+logic [31:0] bytes_left_to_send_q;\
+logic [31:0] dst_addr_q;\
+logic        first_trsn_q;\
+logic [31:0] bytes_to_process;\
+logic [31:0] current_pkt_addr;  \
+logic [31:0]  start_off;\
+logic [31:0]  last_addition_q, last_addition_d;\
+\
+// ============================================================\
+// Combinatorial Block\
+// ============================================================\
+\
+always_comb begin\
+	\
+	// General\
+	error_d = OK;\
+	\
+	// Network Logic\
+	dst_addr           = '0;\
+	data_transfer_size = '0;\
+	packet_decoded     = '0;\
+	packet_finished    = '0;\
+	bytes_so_far_d     = bytes_so_far_q;\
+	\
+	// AXI FSM\
+	fifo_rd_en        	 = '0;\
+	trsn_size            = '0;\
+	axi_state_d  	  	 = axi_state_q;\
+	burst_left_d 	  	 = burst_left_q;\
+	axi_desc_d        	 = axi_desc_q;\
+	last_burst_strb_d 	 = last_burst_strb_q;\
+	axi_desc_d.aw.valid  = '0;\
+	axi_desc_d.aw.size 	 = 3'(unsigned'($clog2(BUS_WIDTH_BYTES)));\
+	axi_desc_d.aw.burst  = INCR;\
+	axi_desc_d.w.valid   = '0;\
+	axi_desc_d.b.ready   = '0;\
+	bytes_to_process     = '0;\
+	start_off            = '0;\
+	last_addition_d      = '0;\
+	\
+	// ============================================================\
+	// Network Logic\
+	// ============================================================\
+	\
+	// Network parsing must be done in one cycle for a few reasons:\
+	// 1. High Throughput - Support for cases where an entire packet arrives in one cycle (common with wide bus architectures).\
+	// 2. Accurate Synchronization - Preventing pointer loss for back-to-back small packets that conclude before the FSM transitions.\
+	//    ensuring the next packet's start index is correctly locked.\
+	\
+	if (net_in_handshake) begin\
+		bytes_so_far_d = bytes_so_far_q + pkt_len_t'(BUS_WIDTH_BYTES);\
+	end\
+	\
+	parse_packet(\
+			.bytes_so_far    (bytes_so_far_q),\
+			.start_idx       (desc_fifo[fifo_wptr_q].start_idx),\
+			.already_decoded (already_decoded_q),\
+			.error           (error_d),\
+			.dst_addr        (dst_addr),\
+			.size            (data_transfer_size),\
+			.decoded         (packet_decoded),\
+			.finished        (packet_finished)\
+		);\
+\
+	\
+	// ============================================================\
+	// AXI FSM\
+	// ============================================================\
+	\
+	unique case (axi_state_q)\
+		\
+		PREP_XFER: begin\
+			if (fifo_count_q > 3'd0) begin\
+				if (desc_fifo[fifo_rptr_q].err == OK) begin\
+					// Packet is valid\
+										\
+										\
+					// Determine how many bytes are actually left to send for this packet\
+					// If it's the first transaction, use the total size from FIFO\
+					// Otherwise, use the remaining bytes counter\
+					bytes_to_process = first_trsn_q ? desc_fifo[fifo_rptr_q].size : bytes_left_to_send_q;\
+					axi_desc_d.aw.addr = first_trsn_q ? current_pkt_addr : dst_addr_q;\
+					\
+					// Split packet to multiple transactions if needed\
+					if (bytes_to_process > MAX_BYTES_IN_TRSN) begin\
+						trsn_size =  MAX_BYTES_IN_TRSN;\
+					end else begin\
+						trsn_size = bytes_to_process;\
+					end\
+					\
+					// Set AW parameters for current transaction\
+					set_axi_aw(\
+							.size         (trsn_size),\
+							.is_first     (first_trsn_q),\
+							.is_last      ((trsn_size == MAX_BYTES_IN_TRSN) ? 1'b0 : 1'b1),\
+							.axi_aw_len   (axi_desc_d.aw.len), \
+							.burst_count  (burst_left_d), \
+							.last_strb    (last_burst_strb_d),\
+							.last_addition(last_addition_d)\
+						);\
+					\
+					// Get ready to send AW\
+					axi_desc_d.aw.valid = 1'b1;\
+					axi_state_d = SEND_AW;\
+				\
+				end else begin\
+					// Packet is invalid, proceed to next\
+					fifo_rd_en = 1'b1;\
+				end\
+			end\
+		end\
+		\
+		SEND_AW: begin	\
+			axi_desc_d.aw.valid = 1'b1;\
+			\
+			if(slave_out_aw_handshake == 1'b1) begin\
+				// Transfer is over after one cycle\
+				axi_desc_d.aw.valid = 1'b0;\
+				\
+				// Set W channel for first send\
+				axi_state_d = SEND_W;\
+				\
+				// If it's a single beat, it needs to account for both start and end\
+				if (burst_left_q == 8'd1) begin\
+					start_off = first_trsn_q ? IP_BASE_ALIGN_NEEDED : '0;\
+					axi_desc_d.w.strb = (strb_t'('1) << start_off) & last_burst_strb_d;\
+					axi_desc_d.w.last = 1'b1;\
+				end else begin\
+					axi_desc_d.w.strb = (strb_t'('1) << (first_trsn_q ? IP_BASE_ALIGN_NEEDED : '0));\
+				end\
+				\
+				get_w_data(send_index_q, axi_desc_d.w.data);\
+				axi_desc_d.w.valid = 1'b1;\
+			end\
+		end\
+		\
+		SEND_W: begin\
+			axi_desc_d.w.valid = 1'b1;\
+			\
+			if(slave_out_w_handshake) begin\
+				\
+				burst_left_d = burst_left_q - 8'b1;\
+				\
+				if (burst_left_d == 8'b0) begin\
+					// All data has been sent\
+					axi_desc_d.w.valid = 1'b0;\
+					axi_desc_d.w.last = 1'b0;\
+					\
+					// Set B channel\
+					axi_desc_d.b.ready = 1'b1;\
+					axi_state_d = SEND_B;\
+				end			\
+				else begin\
+					get_w_data(send_index_q, axi_desc_d.w.data);\
+					// If the NEXT beat is the last one\
+					if (burst_left_d == 8'd1) begin\
+						axi_desc_d.w.last = 1'b1;\
+						axi_desc_d.w.strb = last_burst_strb_q;\
+					end else begin\
+						axi_desc_d.w.strb = strb_t'('1); // Full middle beat\
+					end\
+				end\
+			end\
+		end\
+		\
+		SEND_B: begin	\
+			axi_desc_d.b.ready = 1'b1;\
+			\
+			if(slave_in_b_handshake == 1'b1) begin\
+				axi_desc_d.b.ready = 1'b0;\
+				if (bytes_left_to_send_q == trsn_size_q) begin\
+					fifo_rd_en  = 1'b1;\
+				end\
+				axi_state_d = PREP_XFER;\
+				if (axi_desc_i.b.resp != OKAY) begin\
+					error_d = error_t'(axi_desc_i.b.resp);\
+				end\
+			end	\
+		end\
+		\
+		default: axi_state_d = PREP_XFER;\
+	endcase\
+\
+end\
+\
+\
+// ============================================================\
+// Sequential Block\
+// ============================================================\
+\
+always_ff @(posedge clk or negedge rst_n) begin\
+	\
+	if (!rst_n) begin\
+		axi_state_q          <= PREP_XFER;\
+		axi_desc_q           <= '0;\
+		burst_left_q         <= '0;\
+		net_in_ready         <= '0;\
+		save_index_q         <= '0;\
+		send_index_q 	     <= '0;\
+		last_burst_strb_q    <= '0;\
+		bytes_so_far_q       <= '0;\
+		fifo_count_q	     <= '0;\
+		fifo_wptr_q          <= '0;\
+		fifo_rptr_q          <= '0;\
+		already_decoded_q    <= '0;\
+		bytes_left_to_send_q <= '0;\
+		dst_addr_q           <= '0;\
+		first_trsn_q  		 <= 1'b1;\
+		trsn_size_q			 <= '0;\
+		last_addition_q		 <= '0;\
+		for (int unsigned i = 0; i < BATCH_BUF_BYTES; i++) begin\
+			batch_buffer[i] <= '0;\
+		end\
+		for (int i = 0; i < 4; i++) begin\
+			desc_fifo[i] <= '0;\
+		end\
+		desc_fifo[0].start_send_idx <= buf_idx_t'(ALIGN_IP_BASE_OFFSET);\
+		\
+	end\
+	\
+	else begin\
+		axi_state_q        <= axi_state_d;\
+		burst_left_q       <= burst_left_d;\
+		axi_desc_q         <= axi_desc_d;\
+		last_burst_strb_q  <= last_burst_strb_d;\
+		bytes_so_far_q     <= bytes_so_far_d;\
+		net_in_ready 	   <= 1'b1; 	// NetAXI is always ready to receive packets\
+		\
+		// ============================================================\
+		// Network Logic\
+		// ============================================================\
+		\
+		// NetAXI is always ready to receive packets\
+		if(net_in_handshake == 1'b1) begin\
+			for (int unsigned i = 0; i < BUS_WIDTH_BYTES; i++) begin\
+				batch_buffer[buf_idx_t'(save_index_q + buf_idx_t'(i))] <= bus[i*8 +: 8];\
+			end\
+			save_index_q <= (save_index_q + BUS_WIDTH_BYTES_VEC) % BATCH_BUF_BYTES_VEC;\
+		end\
+		\
+		// When sufficient data is in, save packet decoding fields\
+		if (packet_decoded == 1'b1) begin\
+			desc_fifo[fifo_wptr_q].err      <= error_d;\
+			desc_fifo[fifo_wptr_q].dst_addr <= dst_addr;\
+			desc_fifo[fifo_wptr_q].size     <= data_transfer_size;\
+			fifo_count_q   					<= fifo_count_q + 3'b1;\
+			already_decoded_q               <= 1'b1;\
+		end\
+		\
+		// Packet was invalid - prepare for next packet\
+		if (error_d != OK) begin\
+			bytes_so_far_q    						<= '0;\
+			fifo_wptr_q       						<= fifo_wptr_q + 2'b1;\
+			fifo_count_q   	  						<= fifo_count_q + 3'b1;\
+			desc_fifo[fifo_wptr_q].err  			<= error_d;\
+			desc_fifo[fifo_wptr_q + 2'b1].start_idx <= save_index_q;\
+			desc_fifo[fifo_wptr_q + 2'b1].start_send_idx <= (save_index_q + buf_idx_t'(ALIGN_IP_BASE_OFFSET)) % BATCH_BUF_BYTES_VEC;\
+			if (net_in_handshake == 1'b1) begin\
+				desc_fifo[fifo_wptr_q + 2'b1].start_idx <= (save_index_q + BUS_WIDTH_BYTES_VEC) % BATCH_BUF_BYTES_VEC;\
+				desc_fifo[fifo_wptr_q + 2'b1].start_send_idx <= (save_index_q + BUS_WIDTH_BYTES_VEC + buf_idx_t'(ALIGN_IP_BASE_OFFSET)) % BATCH_BUF_BYTES_VEC;\
+			end\
+		end\
+		\
+		// Packet finished transmitting - prepare for next packet\
+		if (packet_finished == 1'b1) begin\
+			bytes_so_far_q 							<= '0;\
+			already_decoded_q 						<= '0;\
+			fifo_wptr_q       						<= fifo_wptr_q + 2'b1;\
+			desc_fifo[fifo_wptr_q + 2'b1].err       <= error_d;\
+			desc_fifo[fifo_wptr_q + 2'b1].dst_addr  <= dst_addr;\
+			desc_fifo[fifo_wptr_q + 2'b1].size      <= data_transfer_size;\
+			desc_fifo[fifo_wptr_q + 2'b1].start_idx <= save_index_q;\
+			desc_fifo[fifo_wptr_q + 2'b1].start_send_idx <= (save_index_q + buf_idx_t'(ALIGN_IP_BASE_OFFSET)) % BATCH_BUF_BYTES_VEC;\
+			if (net_in_handshake == 1'b1) begin\
+				desc_fifo[fifo_wptr_q + 2'b1].start_idx <= (save_index_q + BUS_WIDTH_BYTES_VEC) % BATCH_BUF_BYTES_VEC;\
+				desc_fifo[fifo_wptr_q + 2'b1].start_send_idx <= (save_index_q + BUS_WIDTH_BYTES_VEC + buf_idx_t'(ALIGN_IP_BASE_OFFSET)) % BATCH_BUF_BYTES_VEC;\
+			end\
+		end\
+		\
+		// ============================================================\
+		// AXI FSM\
+		// ============================================================\
+		\
+		// Update parameters for next transaction if multiple are needed\
+		if (first_trsn_q == 1'b1 && fifo_count_q > '0 && axi_state_q == PREP_XFER) begin\
+			bytes_left_to_send_q <= desc_fifo[fifo_rptr_q].size;\
+			dst_addr_q           <= desc_fifo[fifo_rptr_q].dst_addr;\
+			send_index_q 		 <= desc_fifo[fifo_rptr_q].start_send_idx;\
+			last_addition_q      <= last_addition_d;\
+		end\
+		\
+		// Current packet is read, proceed to next\
+		if (fifo_rd_en == 1'b1) begin\
+			fifo_rptr_q          <= fifo_rptr_q + 2'b1;\
+			fifo_count_q         <= fifo_count_q - 3'b1;\
+			first_trsn_q         <= 1'b1;\
+			bytes_left_to_send_q <= '0;\
+		end\
+		\
+		// This is multi-trsn packet send, update progress\
+		else if (slave_in_b_handshake) begin\
+			bytes_left_to_send_q <= bytes_left_to_send_q - trsn_size_q - last_addition_q;\
+			dst_addr_q           <= dst_addr_q + trsn_size_q;\
+			first_trsn_q         <= '0;\
+		end\
+		\
+		// Capture current transaction size when it starts to avoid combinatorial glitches\
+		if (axi_state_d == SEND_AW && axi_state_q == PREP_XFER) begin\
+			trsn_size_q <= trsn_size;\
+		end \
+		\
+		// Sending has begun, advance sending index\
+		// In last burst - no need to advance index\
+		if ((slave_out_w_handshake && axi_desc_q.w.last == 1'b0) || slave_out_aw_handshake) begin\
+			// Advance ONLY on successful data handshake\
+			send_index_q <= (send_index_q + BUS_WIDTH_BYTES_VEC) % BATCH_BUF_BYTES_VEC;\
+		end\
+		\
+		// In case of friendly fire between network fsm and AXI fsm		\
+		if (fifo_rd_en == 1'b1 && (packet_decoded == 1'b1 || error_d == NO_MAPPED_DST_ADDR || error_d == NON_IP_PROTOCOL)) begin\
+			fifo_count_q <= fifo_count_q;\
+		end\
+		\
+	end\
+end\
+\
+// ============================================================\
+// Assign Block\
+// ============================================================\
+\
+assign net_in_handshake       = (net_in_valid        && net_in_ready);\
+assign slave_out_aw_handshake = (axi_desc_q.aw.valid && axi_desc_i.aw.ready);\
+assign slave_out_w_handshake  = (axi_desc_q.w.valid  && axi_desc_i.w.ready);\
+assign slave_in_b_handshake   = (axi_desc_q.b.ready  && axi_desc_i.b.valid);\
+assign current_pkt_addr       = ((fifo_count_q == '0) && packet_decoded) ? dst_addr : desc_fifo[fifo_rptr_q].dst_addr;\
+assign error_q  			  = error_d;\
+\
+// ============================================================\
+// Functions and Tasks\
+// ============================================================\
+\
+/*------------------------------------------------------------------------------\
+ * Function      : get_field\
+ * Description   : Extract a field from the circular batch_buffer with bit-level precision.\
+ * 				   Supports up to 32-bit wide fields across byte boundaries.\
+ *------------------------------------------------------------------------------*/\
+\
+function automatic logic [31:0] get_field(\
+	input buf_idx_t     base_index,         // Current packet's starting index in the circular buffer\
+	input int unsigned  layer_offset_bytes, // Offset in bytes from packet start (e.g., ETH/IP base)\
+	input int unsigned  field_offset_bits,  // Bit offset within the specified layer\
+	input int unsigned  field_size_bits     // Width of the field to extract (max 32 bits)\
+);\
+	logic [63:0] acc;\
+	int start_bit_abs, start_byte_abs, bit_offset_in_byte, num_bytes_to_read;\
+\
+	// 1. Calculate absolute bit and byte positions within the packet\
+	start_bit_abs       = (layer_offset_bytes * 8) + field_offset_bits;\
+	start_byte_abs      = start_bit_abs / 8;\
+	bit_offset_in_byte  = start_bit_abs % 8; // Bit shift within the first byte\
+\
+	// 2. Determine how many bytes span the requested field (up to 5 for unaligned 32-bit)\
+	num_bytes_to_read   = (bit_offset_in_byte + field_size_bits + 7) / 8;\
+\
+	// 3. Accumulate bytes in Big-Endian (Network) order from the circular buffer\
+	acc = '0;\
+	for (int i = 0; i < 5; i++) begin\
+		if (i < num_bytes_to_read) begin\
+			// Apply modulo to handle circular buffer wrap-around\
+			acc = (acc << 8) | 64'(batch_buffer[(int'(base_index) + start_byte_abs + i) % BATCH_BUF_BYTES]);\
+		end\
+	end\
+\
+	// 4. Align field to the right and apply mask\
+	// Shift right based on remaining bits in the last read byte\
+	acc >>= (8 - ((bit_offset_in_byte + field_size_bits) % 8)) % 8;\
+\
+	// Return the lower bits masked by the requested size\
+	return acc[31:0] & (32'hFFFFFFFF >> (32 - field_size_bits));\
+endfunction\
+\
+/*------------------------------------------------------------------------------\
+ * Function      : set_axi_aw\
+ * Description   : Calculates AXI Address Write (AW) parameters and helper variables \
+ *                 for the W send, based on the packet size and bus alignment.\
+ *------------------------------------------------------------------------------*/\
+\
+task automatic set_axi_aw(\
+		input  logic [31:0] size,\
+		input  logic        is_first,\
+		input  logic        is_last,\
+		output logic [7:0]  axi_aw_len,\
+		output logic [7:0]  burst_count,\
+		output logic [3:0]  last_strb,\
+		output logic [31:0] last_addition\
+	);\
+		logic [31:0] total_span;\
+		logic [31:0] num_bursts;\
+		logic [31:0] current_offset;\
+\
+\
+		// Calculate the "Total Span": \
+		// This includes the initial offset (gap) in the first bus word \
+		// plus the actual data size. It represents the footprint of the \
+		// packet from the start of the first beat to the end of the last.\
+		// Here the first burst alignment is accounted for.\
+		current_offset = is_first ? (IP_BASE_OFFSET % BUS_WIDTH_BYTES) : 0;\
+		total_span = current_offset + size;\
+		\
+		// 3. Calculate the number of beats required:\
+		// We divide the total span by the bus width and always round up.\
+		// Formula used: (A + B - 1) / B  => standard hardware logic for ceiling division.\
+		// Note: Standard hardware ceiling division: (A + B - 1) / B\
+		// Adding (BUS_WIDTH_BYTES - 1) ensures that any partial remainder (even a single byte)\
+		// "nudges" the calculation to the next whole number, ensuring all data is captured \
+		// in a full AXI beat and no trailing bytes are truncated.\
+		// Here the last burst alignment is accounted for.\
+		num_bursts = (total_span + BUS_WIDTH_BYTES - 1) / BUS_WIDTH_BYTES;\
+\
+		// 4. AXI Protocol Rule: AWLEN is defined as (Number of beats - 1).\
+		// Example: A burst of 1 beat has AWLEN = 0.\
+		axi_aw_len = 8'(num_bursts - 1);\
+		\
+		// 5. burst_count is used by the internal FSM to track W-channel progress.\
+		burst_count = 8'(num_bursts);\
+		\
+		// 6. Calculate last burst strb\
+		if (((total_span % BUS_WIDTH_BYTES) == 0) || (is_last == 1'b0)) begin\
+			last_strb = strb_t'('1);\
+		end else begin\
+			last_strb = (strb_t'('1) >> (BUS_WIDTH_BYTES - (total_span % BUS_WIDTH_BYTES)));\
+		end\
+		\
+		if (((total_span % BUS_WIDTH_BYTES) != 0) && (is_last == 1'b0)) begin\
+			last_addition = BUS_WIDTH_BYTES - (total_span % BUS_WIDTH_BYTES);\
+		end \
+endtask\
+\
+\
+/*------------------------------------------------------------------------------\
+ * Function      : get_addr\
+ * Description   : Performs a lookup in the port-to-address mapping table.\
+ *------------------------------------------------------------------------------*/\
+\
+function automatic bit get_addr(\
+		input  logic [15:0] port,\
+		output logic [31:0] dst_addr\
+);\
+	port_map_entry_t entry;\
+	entry = port_to_addr[port];\
+	\
+	if (!entry.valid) begin\
+		dst_addr = '0;\
+		return 1'b0;\
+	end\
+	\
+	dst_addr = entry.addr;\
+	return 1'b1;\
+endfunction\
+\
+/*------------------------------------------------------------------------------\
+ * Task          : get_w_data\
+ * Description   : Extracts a bus-width word from the batch buffer\
+ *                 starting from the current send index.\
+ *------------------------------------------------------------------------------*/\
+\
+task automatic get_w_data(\
+	input  buf_idx_t current_idx,\
+	output logic [BITS_PER_BUS-1:0] data_out\
+);\
+	/* * This task drives the AXI W-Data channel combinatorially.\
+	 * By passing the current index, we ensure zero-latency \
+	 * data availability for the Slave during the handshake.\
+	 */\
+	for (int unsigned i = 0; i < BUS_WIDTH_BYTES; i++) begin\
+		data_out[i*8 +: 8] = batch_buffer[buf_idx_t'(current_idx + buf_idx_t'(i))];\
+	end\
+endtask\
+\
+/*------------------------------------------------------------------------------\
+ * Task          : parse_packet\
+ * Description   : Combinatorial Packet Parser for NetAXI\
+ *------------------------------------------------------------------------------*/\
+\
+task automatic parse_packet(\
+		\
+	// Inputs\
+	input  buf_idx_t    start_idx,\
+	input  pkt_len_t    bytes_so_far,\
+	input  logic        already_decoded,\
+	\
+	// Outputs\
+	output error_t      error,\
+	output logic [31:0] dst_addr,\
+	output logic [31:0] size,\
+	output logic        decoded,\
+	output logic        finished\
+);\
+\
+	// Internal intermediate logic\
+	logic [15:0] type_length;\
+	logic [31:0] ip_header_size;\
+	logic [15:0] port;\
+	logic        found;\
+\
+	// Default values\
+	error    	   = OK;\
+	dst_addr 	   = '0;\
+	size     	   = '0;\
+	found          = '0;\
+	port           = '0;\
+	decoded  	   = '0;\
+	finished 	   = '0;\
+	type_length    = '0;\
+	ip_header_size = '0;\
+	\
+	// Identify IP type\
+	if ((already_decoded == 1'b0) && (bytes_so_far >= pkt_len_t'(ETH_TYPE_LEN_ABS_LAST_BYTE))) begin\
+		type_length = 16'(get_field(start_idx, ETH_BASE_OFFSET, ETH_TYPE_LEN_BIT_OFFSET, ETH_TYPE_LEN_BIT_SIZE));\
+		\
+		if (type_length == ETH_TYPE_IPV4) begin\
+			if (bytes_so_far >= pkt_len_t'(IP4_TOTAL_LEN_BIT_LAST_BYTE)) begin\
+				size  = get_field(start_idx, IP_BASE_OFFSET, IP4_TOTAL_LEN_BIT_OFFSET, IP4_TOTAL_LEN_BIT_SIZE);\
+				ip_header_size = get_field(start_idx, IP_BASE_OFFSET, IP4_IHL_BIT_OFFSET, IP4_IHL_BIT_SIZE) * 4;\
+			end\
+		end\
+		\
+		else if (type_length == ETH_TYPE_IPV6) begin\
+			if (bytes_so_far >= pkt_len_t'(IP6_PAYLOAD_LAST_BYTE)) begin\
+				size  = get_field(start_idx, IP_BASE_OFFSET, IP6_PAYLOAD_LEN_BIT_OFFSET, IP6_PAYLOAD_LEN_BIT_SIZE) + IPV6_HDR_SIZE;\
+				ip_header_size = IPV6_HDR_SIZE;\
+			end\
+		end \
+		\
+		else begin\
+			error = NON_IP_PROTOCOL;\
+			return;\
+		end\
+	end\
+	\
+	// Extract port\
+	if ((already_decoded == 1'b0) && (error == OK && ip_header_size != 0)) begin\
+		if (bytes_so_far >= pkt_len_t'(ip_header_size + IP_BASE_OFFSET + TRN_DEST_PORT_BYTE_SIZE + TRN_DEST_PORT_BYTE_OFFSET)) begin\
+			port  = 16'(get_field(start_idx, IP_BASE_OFFSET + ip_header_size, TRN_DEST_PORT_BIT_OFFSET, TRN_DEST_PORT_BIT_SIZE));\
+			found = get_addr(port, dst_addr);\
+			\
+			if (!found) begin\
+					error = NO_MAPPED_DST_ADDR;\
+					return;\
+			end else begin\
+				decoded = 1'b1;\
+			end\
+		end\
+	end\
+\
+	// Mark packet as finished\
+	// Packet needs to be decoded in order to get desc_fifo[fifo_wptr_q].size\
+	if ((already_decoded == 1'b1) && (bytes_so_far >= pkt_len_t'(IP_BASE_OFFSET + desc_fifo[fifo_wptr_q].size))) begin\
+		finished = 1'b1;\
+	end\
+endtask\
+\
+endmodule\
+\
+\
+}
